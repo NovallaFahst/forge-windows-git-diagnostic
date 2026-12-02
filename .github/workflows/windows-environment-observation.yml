@@ -1,0 +1,33 @@
+name: Windows temporary directory observation
+
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-environment-observation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps:
+      - name: Observe synthetic directory ownership
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $directory = Join-Path ([System.IO.Path]::GetTempPath()) ('ordinary-observation-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $directory | Out-Null
+          try {
+            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            $owner = (Get-Acl -LiteralPath $directory).GetOwner([System.Security.Principal.SecurityIdentifier])
+            [pscustomobject]@{
+              observation = 'synthetic temporary directory'
+              directory_owner_matches_process_identity = ($owner.Value -eq $identity.User.Value)
+              os_version = [System.Environment]::OSVersion.Version.ToString()
+            } | ConvertTo-Json -Compress
+          } finally {
+            Remove-Item -LiteralPath $directory
+          }
