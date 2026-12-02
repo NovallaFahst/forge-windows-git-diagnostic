@@ -1,0 +1,98 @@
+name: Windows Git path diagnostic
+
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-git-diagnostic.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ordinary-git:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Compare ordinary local Git repositories
+        shell: python
+        run: |
+          import json
+          import platform
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          def emit(**record):
+              print(json.dumps(record, sort_keys=True), flush=True)
+
+          with tempfile.TemporaryDirectory(prefix="git-path-diagnostic-", ignore_cleanup_errors=True) as temp:
+              root = Path(temp)
+              def git(label, *args, cwd=None, expected_stdout=None):
+                  try:
+                      result = subprocess.run(
+                          ["git", "-c", "core.longpaths=true", *map(str, args)],
+                          cwd=cwd, capture_output=True, text=True, errors="replace", timeout=30)
+                      emit(step=label, exit=result.returncode,
+                           stdout=result.stdout.strip().replace(str(root), "<fixture>"),
+                           stderr=result.stderr.strip().replace(str(root), "<fixture>"))
+                      return result.returncode == 0 and (expected_stdout is None or result.stdout.strip() == expected_stdout)
+                  except (OSError, subprocess.TimeoutExpired) as error:
+                      emit(step=label, error=type(error).__name__,
+                           detail=str(error).replace(str(root), "<fixture>"))
+                      return False
+
+              emit(platform=platform.system(), os_version=platform.version(),
+                   python=platform.python_version(), temp_path_length=len(str(root)))
+              if not git("git-version", "--version"):
+                  sys.exit(1)
+              source = root / "source"
+              source.mkdir()
+              (source / "sample.txt").write_text("Synthetic Git fixture\n", encoding="utf-8")
+              setup = [
+                  git("init", "-C", source, "init", "-q"),
+                  git("add", "-C", source, "add", "sample.txt"),
+                  git("commit", "-C", source, "-c", "user.name=Diagnostic",
+                      "-c", "user.email=diagnostic@example.invalid", "commit", "-qm", "fixture"),
+              ]
+              if not all(setup):
+                  sys.exit(1)
+
+              outcomes = []
+              for minimum in (100, 240, 300):
+                  parent = root / ("case-" + str(minimum))
+                  while len(str(parent / "clone")) < minimum:
+                      remaining = minimum - len(str(parent / "clone"))
+                      if remaining == 1:
+                          parent = parent.with_name(parent.name + "a")
+                      else:
+                          parent /= "a" * min(40, remaining - 1)
+                  target = parent / "clone"
+                  emit(case=minimum, path_length=len(str(target)),
+                       git_metadata_path_length=len(str(target / ".git")))
+                  try:
+                      parent.mkdir(parents=True)
+                  except OSError as error:
+                      emit(case=minimum, step="mkdir", error=type(error).__name__,
+                           detail=str(error).replace(str(root), "<fixture>"))
+                      outcomes.append(False)
+                      continue
+                  cloned = git(f"{minimum}-clone", "clone", "--local", "--no-hardlinks",
+                               "--no-checkout", source, target, cwd=parent)
+                  if not cloned:
+                      outcomes.append(False)
+                      continue
+                  via_cwd = git(f"{minimum}-recognition-cwd", "rev-parse", "--is-inside-work-tree", cwd=target, expected_stdout="true")
+                  via_flag = git(f"{minimum}-recognition-C", "-C", target,
+                                 "rev-parse", "--is-inside-work-tree", expected_stdout="true")
+                  metadata = (target / ".git" / "HEAD").is_file()
+                  emit(case=minimum, metadata_present=metadata)
+                  removed = git(f"{minimum}-remote-remove", "remote", "remove", "origin", cwd=target)
+                  outcomes.append(cloned and via_cwd and via_flag and metadata and removed)
+              emit(cases=len(outcomes), passed=sum(outcomes), failed=len(outcomes)-sum(outcomes))
+              sys.exit(0 if all(outcomes) else 1)
